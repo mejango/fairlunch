@@ -255,9 +255,15 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
     /// @custom:param feeProjectId The ID of the fee project.
     /// @custom:param token The token the fee is held in.
     /// @custom:param beneficiary The address that receives the fee project's tokens on retry.
-    mapping(
-        uint256 feeProjectId => mapping(address token => mapping(address beneficiary => uint256 amount))
-    ) public override heldFeeOf;
+    mapping(uint256 feeProjectId => mapping(address token => mapping(address beneficiary => uint256 amount)))
+        public
+        override heldFeeOf;
+
+    /// @notice Total pool fees currently held per token across all fee projects and beneficiaries.
+    /// @dev Excluded from `_burnTokensOf` so burning a lunch's project tokens never burns held fees belonging to
+    /// another lunch that raised in that ERC-20.
+    /// @custom:param token The token the fees are held in.
+    mapping(address token => uint256 amount) public totalHeldFeeOf;
 
     /// @notice The Uniswap V4 hook every lunch's pool uses, which records the price history a burn's buy is bounded by.
     /// @dev Set once by `_DEPLOYER` through `setChainSpecificConstants`. Zero until then.
@@ -391,6 +397,14 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
         burned = _burnTokensOf(projectId);
 
         emit Burn({projectId: projectId, spent: spent, burned: burned, caller: _msgSender()});
+    }
+
+    /// @notice Burn any JBP6 fee-project tokens stranded on this contract by asynchronous Core fee retries.
+    /// @dev Permissionless. Ensures no JBP6 tokens or credits minted to `address(this)` via Core's `processFailedFeeOf`
+    /// remain permanently stranded on this contract.
+    /// @return tokenCount The number of JBP6 tokens burned.
+    function burnStrandedFeeTokens() external nonReentrant returns (uint256 tokenCount) {
+        return _burnTokensOf(_FEE_PROJECT_ID);
     }
 
     /// @notice Collect a served lunch's liquidity fees, burning the token side and paying the money side into JBP6 with
@@ -654,20 +668,13 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
     /// @param feeProjectId The ID of the fee project.
     /// @param token The token the fee is held in.
     /// @param beneficiary The address that receives the fee project's tokens.
-    function processHeldFeeOf(
-        uint256 feeProjectId,
-        address token,
-        address beneficiary
-    )
-        external
-        override
-        nonReentrant
-    {
+    function processHeldFeeOf(uint256 feeProjectId, address token, address beneficiary) external override nonReentrant {
         uint256 amount = heldFeeOf[feeProjectId][token][beneficiary];
         if (amount == 0) {
             revert FairLunch_NoHeldFee({feeProjectId: feeProjectId, token: token, beneficiary: beneficiary});
         }
         delete heldFeeOf[feeProjectId][token][beneficiary];
+        totalHeldFeeOf[token] -= amount;
 
         IJBTerminal terminal = DIRECTORY.primaryTerminalOf({projectId: feeProjectId, token: token});
         if (address(terminal) == address(0)) {
@@ -805,7 +812,11 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
 
             // slither-disable-next-line unused-return
             TERMINAL.sendPayoutsOf({
-                projectId: projectId, token: token, amount: raised, currency: uint32(uint160(token)), minTokensPaidOut: 0
+                projectId: projectId,
+                token: token,
+                amount: raised,
+                currency: uint32(uint160(token)),
+                minTokensPaidOut: 0
             });
 
             // The pool takes at most what `_MAX_POOL_TOKENS` matches, an amount Uniswap V4 can always account for. Any
@@ -1058,11 +1069,20 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
         });
     }
 
-    /// @notice Burn every one of a lunch's tokens this contract holds.
+    /// @notice Burn every one of a lunch's tokens this contract holds, excluding any ERC-20 balance reserved for
+    /// `heldFeeOf`.
     /// @param projectId The ID of the lunch's project.
     /// @return tokenCount The number of tokens burned.
     function _burnTokensOf(uint256 projectId) internal returns (uint256 tokenCount) {
-        tokenCount = TOKENS.totalBalanceOf({holder: address(this), projectId: projectId});
+        uint256 credits = TOKENS.creditBalanceOf({holder: address(this), projectId: projectId});
+        address token = address(TOKENS.tokenOf(projectId));
+        uint256 burnableErc20;
+        if (token != address(0)) {
+            uint256 balance = IERC20(token).balanceOf(address(this));
+            uint256 held = totalHeldFeeOf[token];
+            burnableErc20 = balance > held ? balance - held : 0;
+        }
+        tokenCount = credits + burnableErc20;
         if (tokenCount != 0) {
             CONTROLLER.burnTokensOf({holder: address(this), projectId: projectId, tokenCount: tokenCount, memo: ""});
         }
@@ -1125,9 +1145,13 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
             minReturnedTokens: 0,
             memo: "",
             metadata: ""
-        }) {} catch {
-            if (token != JBConstants.NATIVE_TOKEN) IERC20(token).forceApprove({spender: address(TERMINAL), value: 0});
+        }) {}
+        catch {
+            if (token != JBConstants.NATIVE_TOKEN) {
+                IERC20(token).forceApprove({spender: address(TERMINAL), value: 0});
+            }
             heldFeeOf[feeProjectId][token][beneficiary] += amount;
+            totalHeldFeeOf[token] += amount;
             emit HoldFee({
                 feeProjectId: feeProjectId, token: token, beneficiary: beneficiary, amount: amount, caller: _msgSender()
             });
