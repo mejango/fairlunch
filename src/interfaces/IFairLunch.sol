@@ -8,6 +8,7 @@ import {IJBMultiTerminal} from "@bananapus/core-v6/src/interfaces/IJBMultiTermin
 import {IJBTerminal} from "@bananapus/core-v6/src/interfaces/IJBTerminal.sol";
 import {IJBTokens} from "@bananapus/core-v6/src/interfaces/IJBTokens.sol";
 import {IJBOmnichainDeployer} from "@bananapus/omnichain-deployers-v6/src/interfaces/IJBOmnichainDeployer.sol";
+import {IJBSucker} from "@bananapus/suckers-v6/src/interfaces/IJBSucker.sol";
 import {IJBSuckerRegistry} from "@bananapus/suckers-v6/src/interfaces/IJBSuckerRegistry.sol";
 import {IGeomeanOracle} from "@bananapus/univ4-router-v6/src/interfaces/IGeomeanOracle.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
@@ -50,21 +51,24 @@ interface IFairLunch {
         address caller
     );
 
-    /// @notice Emitted when a payment of a lunch's pool fees into a project reverted and was kept in the lunch's
-    /// balance.
-    /// @param projectId The ID of the lunch's project.
-    /// @param token The lunch's money.
-    /// @param feeProjectId The ID of the project the payment was for.
-    /// @param amount The amount that was kept.
-    /// @param reason Always empty. Kept so the event has the same shape as the terminal's.
-    /// @param caller The address that called the function.
-    event FeeReverted(
-        uint256 indexed projectId,
-        address indexed token,
-        uint256 indexed feeProjectId,
-        uint256 amount,
-        bytes reason,
-        address caller
+    /// @notice Emitted when a pool fee cut that the fee project could not take is held for later retry.
+    /// @param feeProjectId The ID of the fee project.
+    /// @param token The token the fee is held in.
+    /// @param beneficiary The address that receives the fee project's tokens on retry.
+    /// @param amount The amount held.
+    /// @param caller The address that called `collect`.
+    event HoldFee(
+        uint256 indexed feeProjectId, address indexed token, address indexed beneficiary, uint256 amount, address caller
+    );
+
+    /// @notice Emitted when a held pool fee cut is retried and paid to its fee project.
+    /// @param feeProjectId The ID of the fee project.
+    /// @param token The token the fee was held in.
+    /// @param beneficiary The address that received the fee project's tokens.
+    /// @param amount The amount paid.
+    /// @param caller The address that retried the fee.
+    event ProcessHeldFee(
+        uint256 indexed feeProjectId, address indexed token, address indexed beneficiary, uint256 amount, address caller
     );
 
     /// @notice Emitted when a chain's revenue is sent to the lunch's host chain.
@@ -96,6 +100,22 @@ interface IFairLunch {
     /// @param projectId The ID of the project.
     /// @param caller The address that called the function.
     event SetSplitProjectId(uint256 indexed projectId, address caller);
+
+    /// @notice Emitted when a lunch's creator updates `minGas` on an already-mapped sucker token pair.
+    /// @param projectId The ID of the lunch's project.
+    /// @param sucker The sucker whose mapping was updated.
+    /// @param localToken The mapped local token address.
+    /// @param remoteToken The mapped remote token address.
+    /// @param minGas The new minimum gas value.
+    /// @param caller The address that called the function.
+    event UpdateSuckerMinGas(
+        uint256 indexed projectId,
+        IJBSucker indexed sucker,
+        address localToken,
+        bytes32 remoteToken,
+        uint32 minGas,
+        address caller
+    );
 
     /// @notice The registry of the buyback hook that routes a served lunch's payments and cash outs through its pool.
     function BUYBACK_REGISTRY() external view returns (IJBBuybackHookRegistry);
@@ -151,6 +171,20 @@ interface IFairLunch {
     /// the first one.
     function TWAP_WINDOW() external view returns (uint32);
 
+    /// @notice Pool fees a fee project could not take at `collect` time, held until `processHeldFeeOf` succeeds.
+    /// @param feeProjectId The ID of the fee project.
+    /// @param token The token the fee is held in.
+    /// @param beneficiary The address that receives the fee project's tokens on retry.
+    /// @return amount The amount held.
+    function heldFeeOf(
+        uint256 feeProjectId,
+        address token,
+        address beneficiary
+    )
+        external
+        view
+        returns (uint256 amount);
+
     /// @notice The Uniswap V4 hook every lunch's pool uses, which records the price history buybacks are bounded by.
     function oracleHook() external view returns (IGeomeanOracle);
 
@@ -192,6 +226,12 @@ interface IFairLunch {
     /// @return projectId The ID of the lunch's project on this chain.
     function createFor(FairLunchConfig calldata config) external payable returns (uint256 projectId);
 
+    /// @notice Retry paying a held pool fee to its fee project. Reverts if the fee project still cannot take it.
+    /// @param feeProjectId The ID of the fee project.
+    /// @param token The token the fee is held in.
+    /// @param beneficiary The address that receives the fee project's tokens.
+    function processHeldFeeOf(uint256 feeProjectId, address token, address beneficiary) external;
+
     /// @notice Send this chain's revenue to the lunch's host chain.
     /// @param projectId The ID of the lunch's project on this chain.
     function sendHome(uint256 projectId) external payable;
@@ -208,4 +248,19 @@ interface IFairLunch {
     /// @notice One-shot setter for the project that shares pool fees with JBP6 on this chain. Only JBP6's operator.
     /// @param projectId The ID of the project to pay half of the money side of pool fees into.
     function setSplitProjectId(uint256 projectId) external;
+
+    /// @notice Update the `minGas` of an already-mapped token pair on one of a lunch's suckers. Only the creator.
+    /// @param projectId The ID of the lunch's project.
+    /// @param sucker The sucker whose mapping should be updated.
+    /// @param localToken The already-mapped local token address.
+    /// @param remoteToken The already-mapped remote token address.
+    /// @param minGas The new minimum gas value for the mapping.
+    function updateSuckerMinGas(
+        uint256 projectId,
+        IJBSucker sucker,
+        address localToken,
+        bytes32 remoteToken,
+        uint32 minGas
+    )
+        external;
 }

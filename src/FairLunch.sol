@@ -77,7 +77,7 @@ import {FairLunchRecord} from "./structs/FairLunchRecord.sol";
 ///
 /// This contract is each lunch's owner. It deploys `FairLunchDataHook`, each lunch's data hook (wrapped by
 /// `JBOmnichainDeployer`), and `FairLunchPool`, which holds each lunch's liquidity and trades in its pool. This
-/// contract holds no ETH or tokens between calls.
+/// contract holds no ETH or tokens between calls except pool fees held for retry via `processHeldFeeOf`.
 contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBPayerTracker, IERC721Receiver {
     // A library that adds default safety checks to ERC-20 functionality.
     using SafeERC20 for IERC20;
@@ -91,6 +91,9 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
 
     /// @notice Thrown when a lunch has already been served.
     error FairLunch_AlreadyServed(uint256 projectId);
+
+    /// @notice Thrown when a fee project has no primary terminal for a held fee token.
+    error FairLunch_FeeTerminalNotFound(uint256 feeProjectId, address token);
 
     /// @notice Thrown when a lunch's host sucker has no token mapped to send revenue home with.
     error FairLunch_HostMapsNoTokens();
@@ -124,6 +127,9 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
 
     /// @notice Thrown when the creator and the claims would get more than `MAX_GRANTED_PERCENT` together.
     error FairLunch_InvalidTokenPercent(uint256 grantedPercent);
+
+    /// @notice Thrown when there is no held pool fee for the given fee project, token, and beneficiary.
+    error FairLunch_NoHeldFee(uint256 feeProjectId, address token, address beneficiary);
 
     /// @notice Thrown when a lunch has no sucker to its host chain.
     error FairLunch_NoHostSucker(uint256 projectId, uint256 hostChainId);
@@ -192,9 +198,6 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
     /// of the balance.
     uint256 internal constant _SEND_HOME_MULTIPLE = 1_000_000;
 
-    /// @notice The gas a sucker reserves on the remote chain for a claim.
-    uint32 internal constant _SUCKER_MIN_GAS = 200_000;
-
     //*********************************************************************//
     // --------------- public immutable stored properties ---------------- //
     //*********************************************************************//
@@ -245,6 +248,22 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
     //*********************************************************************//
     // --------------------- public stored properties -------------------- //
     //*********************************************************************//
+
+    /// @notice Pool fees a fee project could not take at `collect` time, held here until a retry succeeds.
+    /// @dev Anyone can retry with `processHeldFeeOf`. A failed fee is never forgiven back into the lunch's balance, so
+    /// the gas a caller picks cannot waive the fee, while `collect` stays live.
+    /// @custom:param feeProjectId The ID of the fee project.
+    /// @custom:param token The token the fee is held in.
+    /// @custom:param beneficiary The address that receives the fee project's tokens on retry.
+    mapping(uint256 feeProjectId => mapping(address token => mapping(address beneficiary => uint256 amount)))
+        public
+        override heldFeeOf;
+
+    /// @notice Total pool fees currently held per token across all fee projects and beneficiaries.
+    /// @dev Excluded from `_burnTokensOf` so burning a lunch's project tokens never burns held fees belonging to
+    /// another lunch that raised in that ERC-20.
+    /// @custom:param token The token the fees are held in.
+    mapping(address token => uint256 amount) public totalHeldFeeOf;
 
     /// @notice The Uniswap V4 hook every lunch's pool uses, which records the price history a burn's buy is bounded by.
     /// @dev Set once by `_DEPLOYER` through `setChainSpecificConstants`. Zero until then.
@@ -342,6 +361,10 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
             revert FairLunch_TooEarly({projectId: projectId, readyAt: servedAt + TWAP_WINDOW});
         }
 
+        // Snapshot this contract's JBP6 balances before cashing out so only fees produced by this cash out go to this
+        // lunch's creator (never asynchronous held fees from another lunch).
+        (uint256 feeCreditsBefore, uint256 feeTokensBefore) = _feeBalances();
+
         // Take the lunch's whole balance. The data hook lets this contract, and only it, cash out everything for free.
         uint256 amount = TERMINAL.cashOutTokensOf({
             holder: address(this),
@@ -356,7 +379,9 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
         if (amount != 0) {
             // Revenue that reached the lunch as another project's payout pays its Juicebox fee here. The JBP6 that buys
             // belongs to the creator.
-            _sendFeeTokensTo(record.creator);
+            _sendFeeTokensTo({
+                beneficiary: record.creator, creditsBefore: feeCreditsBefore, tokensBefore: feeTokensBefore
+            });
 
             // Buy as much as the price bound allows. The tokens and the money the buy couldn't spend come back.
             (PoolKey memory key, bool moneyIs0) = _poolOf({projectId: projectId, token: record.token});
@@ -372,6 +397,14 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
         burned = _burnTokensOf(projectId);
 
         emit Burn({projectId: projectId, spent: spent, burned: burned, caller: _msgSender()});
+    }
+
+    /// @notice Burn any JBP6 fee-project tokens stranded on this contract by asynchronous Core fee retries.
+    /// @dev Permissionless. Ensures no JBP6 tokens or credits minted to `address(this)` via Core's `processFailedFeeOf`
+    /// remain permanently stranded on this contract.
+    /// @return tokenCount The number of JBP6 tokens burned.
+    function burnStrandedFeeTokens() external nonReentrant returns (uint256 tokenCount) {
+        return _burnTokensOf(_FEE_PROJECT_ID);
     }
 
     /// @notice Collect a served lunch's liquidity fees, burning the token side and paying the money side into JBP6 with
@@ -404,19 +437,11 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
 
             // What neither project takes goes into the lunch's balance.
             uint256 kept = _payFeeTo({
-                projectId: projectId,
-                feeProjectId: _FEE_PROJECT_ID,
-                token: token,
-                amount: paid - shared,
-                beneficiary: record.creator
+                feeProjectId: _FEE_PROJECT_ID, token: token, amount: paid - shared, beneficiary: record.creator
             });
             if (shared != 0) {
                 kept += _payFeeTo({
-                    projectId: projectId,
-                    feeProjectId: splitProjectId,
-                    token: token,
-                    amount: shared,
-                    beneficiary: record.creator
+                    feeProjectId: splitProjectId, token: token, amount: shared, beneficiary: record.creator
                 });
             }
             if (kept != 0) _addToBalanceOf({projectId: projectId, token: token, amount: kept});
@@ -586,14 +611,13 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
 
         // Everywhere but the host, payments only ever leave through the bridge home. Without one that's ready to carry
         // this chain's money they'd be stuck, so there's no lunch. A mapping that was set and then switched off
-        // doesn't count, nor does one with any gas but `_SUCKER_MIN_GAS`: set too high, it could never send. Nor does
-        // one that arrives as anything but the lunch's money: the host takes nothing else.
+        // doesn't count, nor does one with any gas but the lunch's own `suckerMinGas`: set too high, it could never
+        // send. Nor does one that arrives as anything but the lunch's money: the host takes nothing else.
         if (!isHost) {
             (uint256 enabled,, uint256 minGas, uint256 remoteToken) = ISuckerRoute(
                     address(_hostSuckerOf({projectId: projectId, hostChainId: config.hostChainId}))
-                )
-                .remoteTokenFor(token);
-            if (enabled == 0 || minGas != _SUCKER_MIN_GAS || remoteToken != uint160(config.token)) {
+                ).remoteTokenFor(token);
+            if (enabled == 0 || minGas != config.suckerMinGas || remoteToken != uint160(config.token)) {
                 revert FairLunch_InvalidSuckers();
             }
         }
@@ -614,6 +638,7 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
         record.token = token;
         record.creator = config.creator;
         record.keepPercent = config.keepPercent;
+        record.suckerMinGas = config.suckerMinGas;
         record.keepCap = config.keepCap;
         record.tokenPercent = config.tokenPercent;
         record.vestingDuration = config.vestingDuration;
@@ -634,6 +659,42 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
             creator: config.creator,
             deadline: config.deadline,
             caller: _msgSender()
+        });
+    }
+
+    /// @notice Retry paying a held pool fee to its fee project.
+    /// @dev Anyone can call this. The pay runs with no catch, so a fee project that still cannot take it reverts this
+    /// call and the fee stays held.
+    /// @param feeProjectId The ID of the fee project.
+    /// @param token The token the fee is held in.
+    /// @param beneficiary The address that receives the fee project's tokens.
+    function processHeldFeeOf(uint256 feeProjectId, address token, address beneficiary) external override nonReentrant {
+        uint256 amount = heldFeeOf[feeProjectId][token][beneficiary];
+        if (amount == 0) {
+            revert FairLunch_NoHeldFee({feeProjectId: feeProjectId, token: token, beneficiary: beneficiary});
+        }
+        delete heldFeeOf[feeProjectId][token][beneficiary];
+        totalHeldFeeOf[token] -= amount;
+
+        IJBTerminal terminal = DIRECTORY.primaryTerminalOf({projectId: feeProjectId, token: token});
+        if (address(terminal) == address(0)) {
+            revert FairLunch_FeeTerminalNotFound({feeProjectId: feeProjectId, token: token});
+        }
+
+        uint256 value = _handTo({to: address(terminal), token: token, amount: amount});
+        // slither-disable-next-line unused-return
+        terminal.pay{value: value}({
+            projectId: feeProjectId,
+            token: token,
+            amount: amount,
+            beneficiary: beneficiary,
+            minReturnedTokens: 0,
+            memo: "",
+            metadata: ""
+        });
+
+        emit ProcessHeldFee({
+            feeProjectId: feeProjectId, token: token, beneficiary: beneficiary, amount: amount, caller: _msgSender()
         });
     }
 
@@ -678,11 +739,12 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
             token: token,
             metadata: bytes32(0)
         });
+        (uint256 feeCreditsBefore, uint256 feeTokensBefore) = _feeBalances();
         sucker.toRemote{value: msg.value}(token);
 
         // The sucker's fee bought JBP6 for this contract. It belongs to the caller who paid it. If the fee couldn't be
         // paid, the sucker kept it for this contract to take back.
-        _sendFeeTokensTo(_msgSender());
+        _sendFeeTokensTo({beneficiary: _msgSender(), creditsBefore: feeCreditsBefore, tokensBefore: feeTokensBefore});
         try IJBSuckerExtended(address(sucker)).claimRetainedToRemoteFee(payable(address(this))) {}
             catch {
             // Nothing was kept, or this sucker can't keep any.
@@ -744,18 +806,29 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
                 b: record.keepCap
             })
         });
-        // slither-disable-next-line unused-return
-        TERMINAL.sendPayoutsOf({
-            projectId: projectId, token: token, amount: raised, currency: uint32(uint160(token)), minTokensPaidOut: 0
-        });
+        uint256 poolAmount;
+        {
+            (uint256 feeCreditsBefore, uint256 feeTokensBefore) = _feeBalances();
 
-        // The pool takes at most what `_MAX_POOL_TOKENS` matches, an amount Uniswap V4 can always account for. Any more
-        // stays in the balance for `burn`.
-        uint256 poolAmount =
-            _min({a: _holdingOf(token) - before, b: mulDiv({x: _MAX_POOL_TOKENS, y: unit, denominator: perToken})});
+            // slither-disable-next-line unused-return
+            TERMINAL.sendPayoutsOf({
+                projectId: projectId,
+                token: token,
+                amount: raised,
+                currency: uint32(uint160(token)),
+                minTokensPaidOut: 0
+            });
 
-        // The payout's fee minted JBP6 to this contract as the project's owner. It belongs to the creator.
-        _sendFeeTokensTo(record.creator);
+            // The pool takes at most what `_MAX_POOL_TOKENS` matches, an amount Uniswap V4 can always account for. Any
+            // more stays in the balance for `burn`.
+            poolAmount =
+                _min({a: _holdingOf(token) - before, b: mulDiv({x: _MAX_POOL_TOKENS, y: unit, denominator: perToken})});
+
+            // The payout's fee minted JBP6 to this contract as the project's owner. It belongs to the creator.
+            _sendFeeTokensTo({
+                beneficiary: record.creator, creditsBefore: feeCreditsBefore, tokensBefore: feeTokensBefore
+            });
+        }
 
         // Mint the other side of the market: as many tokens as the pool's money would have bought during the
         // fundraise, so the pool opens at the price payers paid.
@@ -771,12 +844,12 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
         // From here on the buyback hook routes the lunch's payments and cash outs through that pool.
         IJBBuybackHook(address(BUYBACK_REGISTRY.hookOf(projectId)))
             .setPoolFor({
-                projectId: projectId,
-                fee: POOL_FEE,
-                tickSpacing: TICK_SPACING,
-                twapWindow: TWAP_WINDOW,
-                terminalToken: token
-            });
+            projectId: projectId,
+            fee: POOL_FEE,
+            tickSpacing: TICK_SPACING,
+            twapWindow: TWAP_WINDOW,
+            terminalToken: token
+        });
 
         // Whatever the pool's price didn't take: burn the tokens, and leave the money in the balance for the burn.
         // slither-disable-next-line unused-return
@@ -818,8 +891,10 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
                 IJBSucker(suckers[i])
                     .mapToken(
                         JBTokenMapping({
-                            localToken: token, minGas: _SUCKER_MIN_GAS, remoteToken: bytes32(uint256(uint160(token)))
-                        })
+                        localToken: token,
+                        minGas: _recordOf[projectId].suckerMinGas,
+                        remoteToken: bytes32(uint256(uint160(token)))
+                    })
                     );
             }
         }
@@ -867,9 +942,8 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
     function setSplitProjectId(uint256 projectId) external override {
         // Only JBP6's operator: JBP6 is a revnet, and its owner knows who operates it.
         IJBProjects projects = CONTROLLER.PROJECTS();
-        if (!IRevnetOperator(projects.ownerOf(_FEE_PROJECT_ID)).isOperatorOf({
-                revnetId: _FEE_PROJECT_ID, addr: _msgSender()
-            })) {
+        if (!IRevnetOperator(projects.ownerOf(_FEE_PROJECT_ID))
+                .isOperatorOf({revnetId: _FEE_PROJECT_ID, addr: _msgSender()})) {
             revert FairLunch_Unauthorized(_msgSender());
         }
 
@@ -884,6 +958,49 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
         splitProjectId = projectId;
 
         emit SetSplitProjectId({projectId: projectId, caller: _msgSender()});
+    }
+
+    /// @notice Update the `minGas` of an already-mapped token pair on one of a lunch's suckers.
+    /// @dev Callable only by the lunch's creator. Rejects suckers that do not belong to `projectId` and pairs that
+    /// are not already enabled with the exact `remoteToken`, so gas limits can track protocol changes without altering
+    /// token routes or opening mappings early.
+    /// @param projectId The ID of the lunch's project.
+    /// @param sucker The sucker whose token mapping should be updated.
+    /// @param localToken The already-mapped local token address.
+    /// @param remoteToken The already-mapped remote token address.
+    /// @param minGas The new minimum gas value for the mapping.
+    function updateSuckerMinGas(
+        uint256 projectId,
+        IJBSucker sucker,
+        address localToken,
+        bytes32 remoteToken,
+        uint32 minGas
+    )
+        external
+        override
+    {
+        address creator = _recordOf[projectId].creator;
+        if (creator == address(0) || _msgSender() != creator) revert FairLunch_Unauthorized(_msgSender());
+
+        if (!SUCKER_REGISTRY.isSuckerOf({projectId: projectId, addr: address(sucker)})) {
+            revert FairLunch_InvalidSuckers();
+        }
+
+        (uint256 enabled,,, uint256 mappedRemoteToken) = ISuckerRoute(address(sucker)).remoteTokenFor(localToken);
+        if (enabled == 0 || remoteToken == bytes32(0) || bytes32(mappedRemoteToken) != remoteToken) {
+            revert FairLunch_InvalidSuckers();
+        }
+
+        sucker.mapToken(JBTokenMapping({localToken: localToken, minGas: minGas, remoteToken: remoteToken}));
+
+        emit UpdateSuckerMinGas({
+            projectId: projectId,
+            sucker: sucker,
+            localToken: localToken,
+            remoteToken: remoteToken,
+            minGas: minGas,
+            caller: _msgSender()
+        });
     }
 
     //*********************************************************************//
@@ -952,11 +1069,20 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
         });
     }
 
-    /// @notice Burn every one of a lunch's tokens this contract holds.
+    /// @notice Burn every one of a lunch's tokens this contract holds, excluding any ERC-20 balance reserved for
+    /// `heldFeeOf`.
     /// @param projectId The ID of the lunch's project.
     /// @return tokenCount The number of tokens burned.
     function _burnTokensOf(uint256 projectId) internal returns (uint256 tokenCount) {
-        tokenCount = TOKENS.totalBalanceOf({holder: address(this), projectId: projectId});
+        uint256 credits = TOKENS.creditBalanceOf({holder: address(this), projectId: projectId});
+        address token = address(TOKENS.tokenOf(projectId));
+        uint256 burnableErc20;
+        if (token != address(0)) {
+            uint256 balance = IERC20(token).balanceOf(address(this));
+            uint256 held = totalHeldFeeOf[token];
+            burnableErc20 = balance > held ? balance - held : 0;
+        }
+        tokenCount = credits + burnableErc20;
         if (tokenCount != 0) {
             CONTROLLER.burnTokensOf({holder: address(this), projectId: projectId, tokenCount: tokenCount, memo: ""});
         }
@@ -986,14 +1112,14 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
     }
 
     /// @notice Pay an amount of a lunch's pool fees into a project, if it takes the money in this contract's terminal.
-    /// @param projectId The ID of the lunch's project.
+    /// @dev If the project takes the token in `TERMINAL` but `pay` reverts, the cut is held in `heldFeeOf` for a later
+    /// `processHeldFeeOf` rather than blocking `collect` or forgiving the fee back into the lunch's balance.
     /// @param feeProjectId The ID of the project to pay.
     /// @param token The lunch's money.
     /// @param amount The amount to pay.
     /// @param beneficiary The address that gets the tokens the payment mints.
-    /// @return kept The amount the project didn't take: all of it or none of it.
+    /// @return kept The amount the project doesn't take in `TERMINAL`: all of it or none of it.
     function _payFeeTo(
-        uint256 projectId,
         uint256 feeProjectId,
         address token,
         uint256 amount,
@@ -1002,28 +1128,16 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
         internal
         returns (uint256 kept)
     {
-        // The lookup is in a try because it asks the paid project's terminals whether they take the token, and that
-        // is code the project chooses.
-        try DIRECTORY.primaryTerminalOf({projectId: feeProjectId, token: token}) returns (IJBTerminal terminal) {
-            // Only pay through this contract's terminal.
-            if (terminal != IJBTerminal(address(TERMINAL))) return amount;
-        } catch {
-            // The lookup reverted, so the lunch keeps the amount. The reason is left out: copying it would let the
-            // project block `collect` by reverting with more data than the gas left can copy.
-            emit FeeReverted({
-                projectId: projectId,
-                token: token,
-                feeProjectId: feeProjectId,
-                amount: amount,
-                reason: "",
-                caller: _msgSender()
-            });
-            return amount;
-        }
+        // A fee project that takes the token through another terminal, or not at all, is a deterministic fact: the
+        // lunch keeps the amount.
+        IJBTerminal terminal = DIRECTORY.primaryTerminalOf({projectId: feeProjectId, token: token});
+        if (terminal != IJBTerminal(address(TERMINAL))) return amount;
 
-        // The payment runs the paid project's hooks, so it's in a try too.
+        // If the project takes the token here but `pay` reverts (for example, paused pay or a reverting hook), hold
+        // the cut for later retry so `collect` stays live without forgiving the fee.
+        uint256 value = _handTo({to: address(TERMINAL), token: token, amount: amount});
         // slither-disable-next-line unused-return
-        try TERMINAL.pay{value: _handTo({to: address(TERMINAL), token: token, amount: amount})}({
+        try TERMINAL.pay{value: value}({
             projectId: feeProjectId,
             token: token,
             amount: amount,
@@ -1033,16 +1147,14 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
             metadata: ""
         }) {}
         catch {
-            // The project didn't take it, so the lunch keeps the amount. The reason is left out here too.
-            emit FeeReverted({
-                projectId: projectId,
-                token: token,
-                feeProjectId: feeProjectId,
-                amount: amount,
-                reason: "",
-                caller: _msgSender()
+            if (token != JBConstants.NATIVE_TOKEN) {
+                IERC20(token).forceApprove({spender: address(TERMINAL), value: 0});
+            }
+            heldFeeOf[feeProjectId][token][beneficiary] += amount;
+            totalHeldFeeOf[token] += amount;
+            emit HoldFee({
+                feeProjectId: feeProjectId, token: token, beneficiary: beneficiary, amount: amount, caller: _msgSender()
             });
-            kept = amount;
         }
     }
 
@@ -1098,34 +1210,38 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
         });
     }
 
-    /// @notice Send all the JBP6 this contract holds to an address.
-    /// @dev This contract never holds JBP6 between calls, so everything it holds came from the current call's fee.
-    /// Credits are claimed into the ERC-20 before sending: a transfer of credits reverts while JBP6 pauses them, and
-    /// that revert would block every payment into a served lunch.
-    /// @param beneficiary The address to send the JBP6 to.
-    function _sendFeeTokensTo(address beneficiary) internal {
+    /// @notice Send only the JBP6 minted to this contract since the caller's snapshot to an address.
+    /// @dev Measuring the delta prevents asynchronous held-fee proceeds belonging to another lunch from being swept to
+    /// this lunch's beneficiary. Credits are claimed into the ERC-20 before sending: a transfer of credits reverts
+    /// while JBP6 pauses them, and that revert would block every payment into a served lunch.
+    /// @param beneficiary The address to send the JBP6 delta to.
+    /// @param creditsBefore This contract's JBP6 credit balance before the fee-producing call.
+    /// @param tokensBefore This contract's JBP6 ERC-20 balance before the fee-producing call.
+    function _sendFeeTokensTo(address beneficiary, uint256 creditsBefore, uint256 tokensBefore) internal {
         IERC20 token = IERC20(address(TOKENS.tokenOf(_FEE_PROJECT_ID)));
-        uint256 credits = TOKENS.creditBalanceOf({holder: address(this), projectId: _FEE_PROJECT_ID});
+        uint256 creditsNow = TOKENS.creditBalanceOf({holder: address(this), projectId: _FEE_PROJECT_ID});
+        uint256 creditsDelta = creditsNow > creditsBefore ? creditsNow - creditsBefore : 0;
 
-        if (credits != 0) {
+        if (creditsDelta != 0) {
             IJBController controller = IJBController(address(DIRECTORY.controllerOf(_FEE_PROJECT_ID)));
 
             // Without an ERC-20 there's nothing to claim into, so the credits themselves are sent.
             if (address(token) == address(0)) {
                 controller.transferCreditsFrom({
-                    holder: address(this), projectId: _FEE_PROJECT_ID, recipient: beneficiary, creditCount: credits
+                    holder: address(this), projectId: _FEE_PROJECT_ID, recipient: beneficiary, creditCount: creditsDelta
                 });
                 return;
             }
 
             controller.claimTokensFor({
-                holder: address(this), projectId: _FEE_PROJECT_ID, tokenCount: credits, beneficiary: beneficiary
+                holder: address(this), projectId: _FEE_PROJECT_ID, tokenCount: creditsDelta, beneficiary: beneficiary
             });
         }
 
         if (address(token) != address(0)) {
-            uint256 balance = token.balanceOf(address(this));
-            if (balance != 0) token.safeTransfer({to: beneficiary, value: balance});
+            uint256 tokensNow = token.balanceOf(address(this));
+            uint256 tokensDelta = tokensNow > tokensBefore ? tokensNow - tokensBefore : 0;
+            if (tokensDelta != 0) token.safeTransfer({to: beneficiary, value: tokensDelta});
         }
     }
 
@@ -1139,6 +1255,15 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
     /// @return balance The balance.
     function _balanceOf(uint256 projectId, address token) internal view returns (uint256 balance) {
         return TERMINAL.STORE().balanceOf({terminal: address(TERMINAL), projectId: projectId, token: token});
+    }
+
+    /// @notice This contract's current JBP6 credit and ERC-20 balances.
+    /// @return credits The JBP6 credit balance held by this contract.
+    /// @return tokens The JBP6 ERC-20 balance held by this contract.
+    function _feeBalances() internal view returns (uint256 credits, uint256 tokens) {
+        credits = TOKENS.creditBalanceOf({holder: address(this), projectId: _FEE_PROJECT_ID});
+        IERC20 token = IERC20(address(TOKENS.tokenOf(_FEE_PROJECT_ID)));
+        if (address(token) != address(0)) tokens = token.balanceOf(address(this));
     }
 
     /// @notice How much of a lunch's money this contract holds.
