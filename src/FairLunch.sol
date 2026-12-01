@@ -746,6 +746,11 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
             token: token, messagingGasLimit: messagingGasLimit, feeBeneficiary: _msgSender()
         });
 
+        // Claim any excess bridge transport ETH retained for this contract on the sucker directly to the caller.
+        if (IJBSuckerExtended(address(sucker)).retainedTransportPaymentRefundOf(address(this)) != 0) {
+            IJBSuckerExtended(address(sucker)).claimRetainedTransportPaymentRefund(payable(_msgSender()));
+        }
+
         // The sucker refunds whatever the bridge didn't need. Pass it on to the caller who paid.
         uint256 refund = address(this).balance - ethBefore;
         if (refund != 0) Address.sendValue({recipient: payable(_msgSender()), amount: refund});
@@ -989,7 +994,11 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
             revert FairLunch_InvalidSuckers();
         }
 
-        sucker.mapToken(JBTokenMapping({localToken: localToken, minGas: minGas, remoteToken: remoteToken}));
+        // Updating an existing mapping sends no message, so the destination gas limit is unused here.
+        sucker.mapToken({
+            map: JBTokenMapping({localToken: localToken, minGas: minGas, remoteToken: remoteToken}),
+            messagingGasLimit: 0
+        });
 
         emit UpdateSuckerMinGas({
             projectId: projectId,
