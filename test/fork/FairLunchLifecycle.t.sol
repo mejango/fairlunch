@@ -13,6 +13,7 @@ import {JBConstants} from "@bananapus/core-v6/src/libraries/JBConstants.sol";
 import {JBMetadataResolver} from "@bananapus/core-v6/src/libraries/JBMetadataResolver.sol";
 import {JBRuleset} from "@bananapus/core-v6/src/structs/JBRuleset.sol";
 import {IJBOmnichainDeployer} from "@bananapus/omnichain-deployers-v6/src/interfaces/IJBOmnichainDeployer.sol";
+import {IJBSucker} from "@bananapus/suckers-v6/src/interfaces/IJBSucker.sol";
 import {IJBSuckerRegistry} from "@bananapus/suckers-v6/src/interfaces/IJBSuckerRegistry.sol";
 import {IGeomeanOracle} from "@bananapus/univ4-router-v6/src/interfaces/IGeomeanOracle.sol";
 import {ERC2771Context} from "@openzeppelin/contracts/metatx/ERC2771Context.sol";
@@ -85,6 +86,24 @@ contract ForwardingCreator {
 
     receive() external payable {
         TERMINAL.pay{value: msg.value}(payInto, JBConstants.NATIVE_TOKEN, msg.value, address(this), 0, "", "");
+    }
+}
+
+/// @notice A creator that delivers JBP6 onto `FairLunch` inside `receive()` (simulating an async Core fee settlement
+/// triggered during `serve()`).
+contract CallbackFeeCreditor {
+    IERC20 internal immutable JBP6;
+    address internal immutable TARGET;
+    uint256 internal immutable AMOUNT;
+
+    constructor(IERC20 jbp6, address target, uint256 amount) {
+        JBP6 = jbp6;
+        TARGET = target;
+        AMOUNT = amount;
+    }
+
+    receive() external payable {
+        JBP6.transfer(TARGET, AMOUNT);
     }
 }
 
@@ -1190,8 +1209,8 @@ contract FairLunchLifecycle is Test {
         _assertHoldsNothing(id);
     }
 
-    /// @notice A set project whose terminals break the lookup doesn't block `collect`: the lunch keeps that half.
-    function test_collect_survivesASetProjectWhoseLookupReverts() public {
+    /// @notice A set project whose terminal lookup reverts fails closed rather than silently forgiving the fee.
+    function test_collect_revertsWhenSetProjectLookupReverts() public {
         uint256 id = _served(0, 0, 0);
         uint256 partner = _partner(60);
         address operator = address(0x09E7A702);
@@ -1203,24 +1222,15 @@ contract FairLunchLifecycle is Test {
         vm.mockCallRevert(
             address(lunch.DIRECTORY()),
             abi.encodeWithSignature("primaryTerminalOf(uint256,address)", partner, JBConstants.NATIVE_TOKEN),
-            new bytes(500_000)
+            "broken"
         );
-        uint256 lunchBalance = _balance(id);
-        // The kept half is reported the way the terminal reports a fee it couldn't pay.
-        vm.expectEmit(true, true, true, false, address(lunch));
-        emit IFairLunch.FeeReverted(id, JBConstants.NATIVE_TOKEN, partner, 0, "", address(0));
-        uint256 gasBefore = gasleft();
-        (, uint256 ethPaid) = lunch.collect(id);
-
-        // Half a megabyte of revert data isn't copied or logged, which alone would cost over four million gas.
-        assertLt(gasBefore - gasleft(), 2_000_000, "the revert data wasn't copied");
-        assertEq(_balance(partner), 0, "partner took nothing");
-        assertEq(_balance(id), lunchBalance + ethPaid / 2, "the lunch kept the partner's half");
-        _assertHoldsNothing(id);
+        vm.expectRevert("broken");
+        lunch.collect(id);
     }
 
-    /// @notice If the set project won't take its half, the lunch's balance does, and JBP6 still gets its half.
-    function test_collect_keepsTheHalfTheSetProjectRefuses() public {
+    /// @notice If the set project refuses its half, the cut is held for retry rather than forgiven, while JBP6 still
+    /// gets its half.
+    function test_collect_holdsTheHalfTheSetProjectRefuses() public {
         uint256 id = _served(0, 0, 0);
 
         // A lunch nobody funded stops taking payments at its deadline.
@@ -1234,15 +1244,70 @@ contract FairLunchLifecycle is Test {
         vm.warp(block.timestamp + 30 days);
         uint256 jbp6Before = TOKENS.totalBalanceOf(creator, 1);
         uint256 lunchBalance = _balance(id);
-        // The kept half is reported the way the terminal reports a fee it couldn't pay.
         vm.expectEmit(true, true, true, false, address(lunch));
-        emit IFairLunch.FeeReverted(id, JBConstants.NATIVE_TOKEN, partner, 0, "", address(0));
+        emit IFairLunch.HoldFee(partner, JBConstants.NATIVE_TOKEN, creator, 0, address(this));
         (, uint256 ethPaid) = lunch.collect(id);
 
         assertEq(_balance(partner), 0, "partner took nothing");
-        assertEq(_balance(id), lunchBalance + ethPaid / 2, "the lunch kept the partner's half");
+        assertEq(_balance(id), lunchBalance, "the lunch didn't forgive the partner's half");
+        assertEq(
+            lunch.heldFeeOf(partner, JBConstants.NATIVE_TOKEN, creator),
+            ethPaid / 2,
+            "the partner's half is held for retry"
+        );
+        assertEq(lunch.totalHeldFeeOf(JBConstants.NATIVE_TOKEN), ethPaid / 2, "totalHeldFeeOf tracks the held half");
         assertGt(TOKENS.totalBalanceOf(creator, 1), jbp6Before, "creator earned JBP6 on the rest");
-        _assertHoldsNothing(id);
+    }
+
+    /// @notice Serving a lunch pays fees directly to its creator via `useAllowanceOf`, so a creator callback that
+    /// lands JBP6 on `FairLunch` mid-`serve()` cannot sweep those tokens.
+    function test_serve_callbackCannotSweepQueuedJbp6Fees() public {
+        IERC20 jbp6 = _token(1);
+        uint256 parked = 7e18;
+        deal(address(jbp6), address(lunch), parked);
+
+        CallbackFeeCreditor hostile = new CallbackFeeCreditor(jbp6, address(lunch), 3e18);
+        deal(address(jbp6), address(hostile), 3e18);
+
+        uint256 id = lunch.createFor{value: PROJECTS.creationFee()}(_config(address(hostile), FIFTH, 5 ether, 0));
+        _pay(id, alice, 10 ether);
+        vm.warp(deadline + 1);
+
+        lunch.serve(id);
+
+        // Neither the pre-existing JBP6 nor the JBP6 delivered during the creator's `receive()` callback was swept.
+        assertEq(jbp6.balanceOf(address(lunch)), parked + 3e18, "queued and async JBP6 stayed untouched on FairLunch");
+        assertGt(TOKENS.totalBalanceOf(address(hostile), 1), 0, "creator still received its own serve fee directly");
+        // And `burnStrandedFeeTokens` clears stranded JBP6 cleanly via DIRECTORY.controllerOf(1).
+        uint256 burned = lunch.burnStrandedFeeTokens();
+        assertEq(burned, parked + 3e18, "all stranded JBP6 burned");
+        assertEq(jbp6.balanceOf(address(lunch)), 0, "no stranded JBP6 left");
+    }
+
+    /// @notice `createFor` and `updateSuckerMinGas` reject `minGas` above `MAX_SUCKER_MIN_GAS`.
+    function test_suckerMinGas_rejectsAboveMaxCap() public {
+        FairLunchConfig memory tooHigh = _config(creator, 0, 0, 0);
+        tooHigh.suckerMinGas = lunch.MAX_SUCKER_MIN_GAS() + 1;
+        uint256 fee = PROJECTS.creationFee();
+        vm.expectRevert(FairLunch.FairLunch_InvalidSuckers.selector);
+        lunch.createFor{value: fee}(tooHigh);
+
+        uint256 id = _served(0, 0, 0);
+        address fakeSucker = address(0x50CC34);
+        vm.mockCall(
+            address(REGISTRY),
+            abi.encodeCall(REGISTRY.isSuckerOf, (id, fakeSucker)),
+            abi.encode(true)
+        );
+        vm.prank(creator);
+        vm.expectRevert(FairLunch.FairLunch_InvalidSuckers.selector);
+        lunch.updateSuckerMinGas({
+            projectId: id,
+            sucker: IJBSucker(fakeSucker),
+            localToken: JBConstants.NATIVE_TOKEN,
+            remoteToken: bytes32(uint256(uint160(JBConstants.NATIVE_TOKEN))),
+            minGas: type(uint32).max
+        });
     }
 
     //*********************************************************************//
