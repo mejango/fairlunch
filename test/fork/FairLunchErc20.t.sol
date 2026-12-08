@@ -413,8 +413,8 @@ abstract contract FairLunchErc20 is Test {
         _assertHoldsNothing(id);
     }
 
-    /// @notice Fees JBP6 won't take wait in the lunch's balance instead of blocking the tokens' burn.
-    function test_collect_keepsTheMoneyIfJbp6RefusesIt() public {
+    /// @notice Fees JBP6 refuses are held for retry instead of forgiven back into the lunch's balance.
+    function test_collect_holdsTheMoneyIfJbp6RefusesIt() public {
         uint256 id = _served(0, 0, 0);
         PoolProbe trader = new PoolProbe(POSITION_MANAGER, PERMIT2);
         deal(address(money), address(trader), 100 * unit);
@@ -430,9 +430,10 @@ abstract contract FairLunchErc20 is Test {
 
         (, uint256 paid) = lunch.collect(id);
         assertGt(paid, 0, "fees collected");
-        assertEq(_balance(id), balance + paid, "waits for the burn");
+        assertEq(_balance(id), balance, "lunch balance unchanged while fee is held");
+        assertEq(lunch.heldFeeOf(1, address(money), creator), paid, "held for retry");
+        assertEq(lunch.totalHeldFeeOf(address(money)), paid, "totalHeldFeeOf updated");
         assertEq(money.allowance(address(lunch), address(TERMINAL)), 0, "no allowance left");
-        _assertHoldsNothing(id);
     }
 }
 

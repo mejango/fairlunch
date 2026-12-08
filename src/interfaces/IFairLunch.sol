@@ -136,6 +136,9 @@ interface IFairLunch {
     /// `JBConstants.SPLITS_TOTAL_PERCENT`.
     function MAX_GRANTED_PERCENT() external view returns (uint256);
 
+    /// @notice The highest `minGas` a lunch's sucker mapping may carry, keeping `sendHome` below bridge gas limits.
+    function MAX_SUCKER_MIN_GAS() external view returns (uint32);
+
     /// @notice The deployer every lunch is launched through, which wires up its suckers.
     function OMNICHAIN_DEPLOYER() external view returns (IJBOmnichainDeployer);
 
@@ -176,14 +179,7 @@ interface IFairLunch {
     /// @param token The token the fee is held in.
     /// @param beneficiary The address that receives the fee project's tokens on retry.
     /// @return amount The amount held.
-    function heldFeeOf(
-        uint256 feeProjectId,
-        address token,
-        address beneficiary
-    )
-        external
-        view
-        returns (uint256 amount);
+    function heldFeeOf(uint256 feeProjectId, address token, address beneficiary) external view returns (uint256 amount);
 
     /// @notice The Uniswap V4 hook every lunch's pool uses, which records the price history buybacks are bounded by.
     function oracleHook() external view returns (IGeomeanOracle);

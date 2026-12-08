@@ -9,7 +9,6 @@ import {IJBMultiTerminal} from "@bananapus/core-v6/src/interfaces/IJBMultiTermin
 import {IJBPayerTracker} from "@bananapus/core-v6/src/interfaces/IJBPayerTracker.sol";
 import {IJBProjects} from "@bananapus/core-v6/src/interfaces/IJBProjects.sol";
 import {IJBRulesetApprovalHook} from "@bananapus/core-v6/src/interfaces/IJBRulesetApprovalHook.sol";
-import {IJBSplitHook} from "@bananapus/core-v6/src/interfaces/IJBSplitHook.sol";
 import {IJBTerminal} from "@bananapus/core-v6/src/interfaces/IJBTerminal.sol";
 import {IJBTokens} from "@bananapus/core-v6/src/interfaces/IJBTokens.sol";
 import {JBConstants} from "@bananapus/core-v6/src/libraries/JBConstants.sol";
@@ -20,7 +19,6 @@ import {JBFundAccessLimitGroup} from "@bananapus/core-v6/src/structs/JBFundAcces
 import {JBRuleset} from "@bananapus/core-v6/src/structs/JBRuleset.sol";
 import {JBRulesetConfig} from "@bananapus/core-v6/src/structs/JBRulesetConfig.sol";
 import {JBRulesetMetadata} from "@bananapus/core-v6/src/structs/JBRulesetMetadata.sol";
-import {JBSplit} from "@bananapus/core-v6/src/structs/JBSplit.sol";
 import {JBSplitGroup} from "@bananapus/core-v6/src/structs/JBSplitGroup.sol";
 import {JBTerminalConfig} from "@bananapus/core-v6/src/structs/JBTerminalConfig.sol";
 import {IJBOmnichainDeployer} from "@bananapus/omnichain-deployers-v6/src/interfaces/IJBOmnichainDeployer.sol";
@@ -166,6 +164,9 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
     /// `JBConstants.SPLITS_TOTAL_PERCENT`. Payers and the pool share the rest, so the supply is at most 100 times
     /// theirs.
     uint256 public constant override MAX_GRANTED_PERCENT = uint256(JBConstants.SPLITS_TOTAL_PERCENT) * 99 / 100;
+
+    /// @notice The highest `minGas` a lunch's sucker mapping may carry, keeping `sendHome` below bridge gas limits.
+    uint32 public constant override MAX_SUCKER_MIN_GAS = 2_000_000;
 
     /// @notice The fee of every lunch's pool, in hundredths of a basis point (1%).
     uint24 public constant override POOL_FEE = 10_000;
@@ -486,6 +487,9 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
                 || token == address(TOKENS.tokenOf(_FEE_PROJECT_ID))
         ) revert FairLunch_InvalidToken(token);
 
+        // A creator can't set `suckerMinGas` above what bridges can carry, or `sendHome` could never send.
+        if (config.suckerMinGas > MAX_SUCKER_MIN_GAS) revert FairLunch_InvalidSuckers();
+
         // A creator can't keep the whole raise: `serve` needs something to open the pool with, and without it the raise
         // would be stuck.
         if (config.keepPercent >= JBConstants.SPLITS_TOTAL_PERCENT) {
@@ -792,43 +796,51 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
         });
         if (raised == 0) revert FairLunch_NothingRaised(projectId);
 
-        // Anything this contract holds beyond this was sent to it by mistake and isn't the lunch's.
+        // Anything this contract holds beyond this was sent to it by mistake or is held pool fees, not the lunch's.
         uint256 before = _holdingOf(token);
 
-        // Pay the whole raise out: the creator's keep to the creator, everything else to this contract as the owner.
-        _queuePayoutOf({
+        // Allow withdrawing the whole raise once via surplus allowance so `feeBeneficiary` goes straight to the
+        // creator on both withdrawals (never landing JBP6 on this contract, synchronously or asynchronously, and
+        // never allowing a creator callback to sweep another lunch's JBP6 fees).
+        uint256 keep = _min({
+            a: mulDiv({x: raised, y: record.keepPercent, denominator: JBConstants.SPLITS_TOTAL_PERCENT}),
+            b: record.keepCap
+        });
+        _queuePayoutOf({projectId: projectId, token: token, raised: raised});
+
+        uint256 received = TERMINAL.useAllowanceOf({
             projectId: projectId,
             token: token,
-            raised: raised,
-            creator: record.creator,
-            keep: _min({
-                a: mulDiv({x: raised, y: record.keepPercent, denominator: JBConstants.SPLITS_TOTAL_PERCENT}),
-                b: record.keepCap
-            })
+            amount: raised - keep,
+            currency: uint32(uint160(token)),
+            minTokensPaidOut: 0,
+            beneficiary: payable(address(this)),
+            feeBeneficiary: payable(record.creator),
+            memo: ""
         });
-        uint256 poolAmount;
-        {
-            (uint256 feeCreditsBefore, uint256 feeTokensBefore) = _feeBalances();
 
+        // Deliver the creator's keep with `feeBeneficiary = record.creator`. A creator that rejects ETH (such as a
+        // contract without `receive`) leaves the keep untouched in the lunch's balance for `burn` instead of blocking
+        // `serve`. Because `POOL.open`, `setPoolFor`, `CLAIMS.fund`, and bridge opens still follow, EIP-150 prevents
+        // OOG-starving this call while completing `serve`.
+        if (keep != 0) {
             // slither-disable-next-line unused-return
-            TERMINAL.sendPayoutsOf({
+            try TERMINAL.useAllowanceOf({
                 projectId: projectId,
                 token: token,
-                amount: raised,
+                amount: keep,
                 currency: uint32(uint160(token)),
-                minTokensPaidOut: 0
-            });
-
-            // The pool takes at most what `_MAX_POOL_TOKENS` matches, an amount Uniswap V4 can always account for. Any
-            // more stays in the balance for `burn`.
-            poolAmount =
-                _min({a: _holdingOf(token) - before, b: mulDiv({x: _MAX_POOL_TOKENS, y: unit, denominator: perToken})});
-
-            // The payout's fee minted JBP6 to this contract as the project's owner. It belongs to the creator.
-            _sendFeeTokensTo({
-                beneficiary: record.creator, creditsBefore: feeCreditsBefore, tokensBefore: feeTokensBefore
-            });
+                minTokensPaidOut: 0,
+                beneficiary: payable(record.creator),
+                feeBeneficiary: payable(record.creator),
+                memo: ""
+            }) {}
+                catch {}
         }
+
+        // The pool takes at most what `_MAX_POOL_TOKENS` matches, an amount Uniswap V4 can always account for. Any
+        // more stays in the balance for `burn`.
+        uint256 poolAmount = _min({a: received, b: mulDiv({x: _MAX_POOL_TOKENS, y: unit, denominator: perToken})});
 
         // Mint the other side of the market: as many tokens as the pool's money would have bought during the
         // fundraise, so the pool opens at the price payers paid.
@@ -982,6 +994,8 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
         address creator = _recordOf[projectId].creator;
         if (creator == address(0) || _msgSender() != creator) revert FairLunch_Unauthorized(_msgSender());
 
+        if (minGas > MAX_SUCKER_MIN_GAS) revert FairLunch_InvalidSuckers();
+
         if (!SUCKER_REGISTRY.isSuckerOf({projectId: projectId, addr: address(sucker)})) {
             revert FairLunch_InvalidSuckers();
         }
@@ -1084,7 +1098,8 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
         }
         tokenCount = credits + burnableErc20;
         if (tokenCount != 0) {
-            CONTROLLER.burnTokensOf({holder: address(this), projectId: projectId, tokenCount: tokenCount, memo: ""});
+            IJBController(address(DIRECTORY.controllerOf(projectId)))
+                .burnTokensOf({holder: address(this), projectId: projectId, tokenCount: tokenCount, memo: ""});
         }
     }
 
@@ -1158,40 +1173,22 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
         }
     }
 
-    /// @notice Queue the ruleset a lunch keeps forever, set up to pay its whole raise out once.
-    /// @dev The payout limit can only ever be used once because the ruleset never cycles. The creator's keep is a
-    /// split, and the rest of the payout goes to this contract as the project's owner.
+    /// @notice Queue the ruleset a lunch keeps forever, set up to withdraw its whole raise once via surplus allowance.
+    /// @dev The surplus allowance can only ever be used once because the ruleset never cycles, and only this contract
+    /// (as the project's owner) can call `useAllowanceOf`.
     /// @param projectId The ID of the lunch's project.
     /// @param token The lunch's money.
-    /// @param raised The amount to make payable.
-    /// @param creator The address that receives the keep.
-    /// @param keep The amount the creator keeps, before the JB fee.
-    function _queuePayoutOf(uint256 projectId, address token, uint256 raised, address creator, uint256 keep) internal {
-        JBCurrencyAmount[] memory payoutLimits = new JBCurrencyAmount[](1);
-        payoutLimits[0] = JBCurrencyAmount({amount: uint224(raised), currency: uint32(uint160(token))});
+    /// @param raised The amount to make withdrawable.
+    function _queuePayoutOf(uint256 projectId, address token, uint256 raised) internal {
+        JBCurrencyAmount[] memory surplusAllowances = new JBCurrencyAmount[](1);
+        surplusAllowances[0] = JBCurrencyAmount({amount: uint224(raised), currency: uint32(uint160(token))});
         JBFundAccessLimitGroup[] memory fundAccessLimitGroups = new JBFundAccessLimitGroup[](1);
         fundAccessLimitGroups[0] = JBFundAccessLimitGroup({
             terminal: address(TERMINAL),
             token: token,
-            payoutLimits: payoutLimits,
-            surplusAllowances: new JBCurrencyAmount[](0)
+            payoutLimits: new JBCurrencyAmount[](0),
+            surplusAllowances: surplusAllowances
         });
-
-        JBSplitGroup[] memory splitGroups;
-        uint256 splitPercent = mulDiv({x: keep, y: JBConstants.SPLITS_TOTAL_PERCENT, denominator: raised});
-        if (splitPercent != 0) {
-            JBSplit[] memory splits = new JBSplit[](1);
-            splits[0] = JBSplit({
-                percent: uint32(splitPercent),
-                projectId: 0,
-                beneficiary: payable(creator),
-                preferAddToBalance: false,
-                lockedUntil: 0,
-                hook: IJBSplitHook(address(0))
-            });
-            splitGroups = new JBSplitGroup[](1);
-            splitGroups[0] = JBSplitGroup({groupId: uint256(uint160(token)), splits: splits});
-        }
 
         JBRulesetConfig[] memory rulesetConfigurations = new JBRulesetConfig[](1);
         rulesetConfigurations[0] = _rulesetConfigOf({
@@ -1199,7 +1196,7 @@ contract FairLunch is ERC2771Context, ReentrancyGuardTransient, IFairLunch, IJBP
             duration: 0,
             weight: 0,
             pausePay: false,
-            splitGroups: splitGroups,
+            splitGroups: new JBSplitGroup[](0),
             fundAccessLimitGroups: fundAccessLimitGroups
         });
 
